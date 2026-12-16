@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Build & Release artifacts
+build/
+dist/
+Release/
+*.spec
+
+# Large MKVToolNix binaries (shipped in GitHub Releases portable zip)
+Tools/mkvmerge.exe
+Tools/mkvextract.exe
+
+# Runtime user config & logs
+settings.json
+*.log
+
+# IDE
+.vscode/
+.idea/
