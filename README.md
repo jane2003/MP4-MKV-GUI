@@ -1,4 +1,4 @@
-# MP4-mkv gui v1.0.0
+# MP4-mkv gui v1.1.0
 
 基于 **PySide6 (Qt6)** 打造的现代 Windows 11 风格 **MP4 / MKV 双引擎无损封包与分离工具**，将 `MP4Box` 与 `MKVToolNix`（`mkvmerge` / `mkvextract`）整合于一个轻量界面中，无需来回切换软件。
 
@@ -10,7 +10,7 @@
   - 支持自由更改输出目录、自动在裸视频流文件名中标记原帧率（如 `_30fps.h264`）。
 - **重混 (Mux) — 手动选择输出封装**：
   - 一键切换 **MP4 容器 (`MP4Box`)** 或 **MKV 容器 (`mkvmerge`)**，自动联动输出后缀。
-  - **MP4 标准软字幕**：无损封装软字幕（不伤害视频流），默认输出全平台兼容的 `sbtl:tx3g` 轨道，保留纯净字幕文件名，并自动兼容 `.srt`（含 GBK/UTF-16 编码）、`.ass`、`.ssa`、`.vtt`。
+  - **MP4 ASS 硬字幕压制（默认）与软字幕备用**：拖入 MP4/MKV 与 `.ass`/`.ssa`/`.srt` 字幕时，默认调用 `FFmpeg (libass)` 将 ASS 特效完整烧录进 MP4 画面，**保持原分辨率、原帧率与无损音频 (`-c:a copy`)**，无字幕轨时自动无损封装；同时保留 MP4 纯文本软字幕（`sbtl:tx3g`）作为备用选项。
   - **MKV 跨容器直转**：支持直接拖入 MP4（含 YouTube AV1 + Opus）无损转封装为 MKV，完整保留轨道与色彩元数据。
   - 完整支持帧率（FPS）、延迟（ms）、26 种语言、PAR 像素宽高比与轨道名称快捷编辑。
 - **分割 (Split) & 合并 (Join) — MP4 / MKV 全支持**：
@@ -21,7 +21,7 @@
 
 ## 📦 下载即用（免安装便携版）
 
-直接前往本仓库右侧 **[Releases](../../releases)** 页面下载 `MP4-mkv-gui-v1.0.0-win64-portable.zip`，解压后双击 `MP4-mkv gui.exe` 即可运行（已内置 `MP4Box.exe`、`mkvmerge.exe`、`mkvextract.exe`、`MediaInfo.dll` 及全部依赖 DLL）。
+直接前往本仓库右侧 **[Releases](../../releases)** 页面下载 `MP4-mkv-gui-v1.1.0-win64-portable.zip`，解压后双击 `MP4-mkv gui.exe` 即可运行（已内置 `MP4Box.exe`、`mkvmerge.exe`、`mkvextract.exe`、`MediaInfo.dll` 及全部依赖 DLL；MP4 硬字幕压制会自动调用系统 `ffmpeg` 或 `Tools\ffmpeg.exe`）。
 
 ## 🛠️ 从源码运行与打包
 

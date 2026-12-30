@@ -14,6 +14,7 @@ from .constants import (
     CONTAINER_EXTENSIONS,
     MKV_EXTENSIONS,
     PRIORITY_LEVELS,
+    get_ffmpeg_path,
     get_gui_log_path,
     get_mkvextract_path,
     get_mkvmerge_path,
@@ -317,25 +318,37 @@ def prepare_mp4_subtitle(sub_path: str) -> str:
     entries: list[tuple[str, str, str]] = []
 
     if ext in {".ass", ".ssa"}:
+        in_events = False
         fmt_fields: list[str] = []
         for raw_line in text.splitlines():
             line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_events = line.lower() == "[events]"
+                continue
+            if not in_events:
+                continue
             if line.lower().startswith("format:") and not fmt_fields:
                 fmt_fields = [f.strip().lower() for f in line.split(":", 1)[1].split(",")]
                 continue
             if not line.lower().startswith("dialogue:"):
                 continue
             payload = line.split(":", 1)[1].lstrip()
-            max_splits = max(9, len(fmt_fields) - 1) if fmt_fields else 9
+            text_idx = fmt_fields.index("text") if "text" in fmt_fields else 9
+            max_splits = max(1, text_idx)
             parts = payload.split(",", max_splits)
-            if len(parts) < 10:
+            if len(parts) <= text_idx:
                 continue
             start_idx = fmt_fields.index("start") if "start" in fmt_fields else 1
             end_idx = fmt_fields.index("end") if "end" in fmt_fields else 2
-            text_idx = fmt_fields.index("text") if "text" in fmt_fields else (len(parts) - 1)
             if max(start_idx, end_idx, text_idx) >= len(parts):
                 continue
-            body = _ASS_OVERRIDE_RE.sub("", parts[text_idx])
+            raw_body = parts[text_idx]
+            # Skip ASS vector drawing commands (e.g. {\p1}m 0 0 l 100 0...)
+            if re.search(r"\{[^}]*\\p[1-9]\b[^}]*\}", raw_body):
+                continue
+            body = _ASS_OVERRIDE_RE.sub("", raw_body)
             body = body.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ").strip()
             if body:
                 entries.append((_ass_time_to_srt(parts[start_idx]), _ass_time_to_srt(parts[end_idx]), body))
@@ -457,6 +470,145 @@ def build_mux_command(
     args.extend(build_global_flags(settings))
     args.extend(["-itags", f"tool={APP_NAME} v{APP_VERSION}"])
     args.extend(["-new", output_path])
+    return args
+
+
+def _escape_ffmpeg_filter_path(path_str: str) -> str:
+    """Escape a file path for FFmpeg libass/subtitles filtergraph syntax on Windows."""
+    s = path_str.replace("\\", "/")
+    s = s.replace(":", r"\:")
+    s = s.replace("'", r"\'")
+    s = s.replace("[", r"\[").replace("]", r"\]")
+    s = s.replace(",", r"\,").replace(";", r"\;")
+    return s
+
+
+def _stage_subtitle_for_ffmpeg(sub_path: str) -> str:
+    """Copy an external subtitle to a clean UTF-8 temp file so FFmpeg libass avoids path/encoding issues."""
+    p = Path(sub_path)
+    if not p.exists():
+        return sub_path
+    ext = p.suffix.lower() or ".ass"
+    text = _read_text_auto(p)
+    digest = hashlib.md5(f"{p.resolve()}|{p.stat().st_mtime_ns}".encode("utf-8", errors="ignore")).hexdigest()[:10]
+    out_dir = Path(tempfile.gettempdir()) / "mp4mkv_gui_subs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staged = out_dir / f"hardsub_{digest}{ext}"
+    staged.write_text(text, encoding="utf-8-sig")
+    return str(staged)
+
+
+def build_mp4_hardsub_command(
+    tracks: list[MediaTrack],
+    output_path: str,
+    video_fps_override: str = "",
+) -> list[str]:
+    """Build FFmpeg command to burn ASS/SRT subtitles into MP4 while preserving original resolution & audio."""
+    ffmpeg_path = get_ffmpeg_path()
+    ffmpeg_exe = str(ffmpeg_path) if ffmpeg_path else "ffmpeg"
+
+    video_tracks = [t for t in tracks if t.kind == "video"]
+    audio_tracks = [t for t in tracks if t.kind == "audio"]
+    sub_tracks = [t for t in tracks if t.kind == "text"]
+
+    args: list[str] = [ffmpeg_exe, "-y", "-hide_banner"]
+
+    # Register media inputs (video & audio); deduplicate container files unless delay differs
+    input_map: dict[tuple[str, int], int] = {}
+    media_inputs: list[tuple[str, int]] = []  # (file_path, delay_ms)
+
+    def _register_input(file_path: str, delay_ms: int) -> int:
+        key = (file_path, delay_ms)
+        if key not in input_map:
+            input_map[key] = len(media_inputs)
+            media_inputs.append(key)
+        return input_map[key]
+
+    v_mapped: list[tuple[MediaTrack, int]] = []
+    for vt in video_tracks:
+        idx = _register_input(vt.file_path, vt.delay_ms)
+        v_mapped.append((vt, idx))
+
+    a_mapped: list[tuple[MediaTrack, int]] = []
+    for at in audio_tracks:
+        idx = _register_input(at.file_path, at.delay_ms)
+        a_mapped.append((at, idx))
+
+    for fpath, delay_ms in media_inputs:
+        if delay_ms != 0:
+            args.extend(["-itsoffset", f"{delay_ms / 1000.0:.3f}"])
+        args.extend(["-i", fpath])
+
+    # Explicit stream mapping
+    for vt, idx in v_mapped:
+        is_container = Path(vt.file_path).suffix.lower() in CONTAINER_EXTENSIONS or bool(vt.container_format)
+        stream_sel = f"{idx}:v:{vt.stream_index}" if is_container else f"{idx}:v:0"
+        args.extend(["-map", stream_sel])
+
+    for at, idx in a_mapped:
+        is_container = Path(at.file_path).suffix.lower() in CONTAINER_EXTENSIONS or bool(at.container_format)
+        stream_sel = f"{idx}:a:{at.stream_index}" if is_container else f"{idx}:a:0"
+        args.extend(["-map", stream_sel])
+
+    # Build video filter chain for hardsub (no scaling -> preserves exact original resolution)
+    vf_parts: list[str] = []
+    for st in sub_tracks:
+        is_embedded = bool(
+            st.container_format
+            and st.container_format.upper()
+            in {"MPEG-4", "AVI", "MPEG-TS", "MPEG-PS", "QUICKTIME", "MATROSKA", "WEBM", "FLASH VIDEO"}
+        )
+        if is_embedded:
+            escaped = _escape_ffmpeg_filter_path(st.file_path)
+            vf_parts.append(f"subtitles='{escaped}':si={st.stream_index}")
+        else:
+            staged = _stage_subtitle_for_ffmpeg(st.file_path)
+            escaped = _escape_ffmpeg_filter_path(staged)
+            ext = Path(st.file_path).suffix.lower()
+            if ext in {".ass", ".ssa"}:
+                vf_parts.append(f"ass='{escaped}'")
+            else:
+                vf_parts.append(f"subtitles='{escaped}'")
+
+    # Optional PAR preservation / override
+    if v_mapped and v_mapped[0][0].par:
+        par_val = v_mapped[0][0].par.replace(":", "/")
+        vf_parts.append(f"setsar={par_val}")
+
+    if vf_parts:
+        args.extend(["-vf", ",".join(vf_parts)])
+
+    # Video encoder: match source codec family (HEVC vs H.264) at high visual quality without changing resolution
+    src_vfmt = (v_mapped[0][0].format_name or "").upper() if v_mapped else ""
+    if "HEVC" in src_vfmt or "265" in src_vfmt:
+        args.extend(["-c:v", "libx265", "-tag:v", "hvc1", "-crf", "18", "-preset", "medium"])
+    else:
+        args.extend(["-c:v", "libx264", "-crf", "18", "-preset", "medium"])
+
+    # FPS: only override if explicitly chosen by user; otherwise preserve original frame timing
+    fps = video_fps_override.strip()
+    if fps and not fps.startswith("自动"):
+        args.extend(["-r", fps])
+
+    # Audio: lossless stream copy
+    if a_mapped:
+        args.extend(["-c:a", "copy"])
+
+    # Preserve track metadata (language & title)
+    if v_mapped:
+        vt = v_mapped[0][0]
+        if vt.lang_code:
+            args.extend(["-metadata:s:v:0", f"language={vt.lang_code}"])
+        if vt.title and vt.title.upper() != "NULL":
+            args.extend(["-metadata:s:v:0", f"title={vt.title}"])
+
+    for out_a_idx, (at, _) in enumerate(a_mapped):
+        if at.lang_code:
+            args.extend([f"-metadata:s:a:{out_a_idx}", f"language={at.lang_code}"])
+        if at.title and at.title.upper() != "NULL":
+            args.extend([f"-metadata:s:a:{out_a_idx}", f"title={at.title}"])
+
+    args.extend(["-movflags", "+faststart", output_path])
     return args
 
 
@@ -691,6 +843,7 @@ class QueueJob:
     status: str = "等待中"  # "等待中" | "执行中" | "已完成" | "失败" | "已中止"
     output_log: str = ""
     post_rename_fps: list[tuple[str, str, str]] | None = None  # [(source_stem, track_id, fps_tag)]
+    duration_sec: float = 0.0  # Optional total duration in seconds for FFmpeg progress calculation
 
     @property
     def command_preview(self) -> str:

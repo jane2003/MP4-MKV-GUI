@@ -50,12 +50,14 @@ from .constants import (
     PRESET_FPS,
     QUEUE_FILE_FILTER,
     SPLIT_FILE_FILTER,
+    get_ffmpeg_path,
 )
 from .mediainfo_wrapper import MediaInfoBridge, MediaTrack
 from .mp4box_engine import (
     QueueJob,
     build_demux_commands,
     build_join_command,
+    build_mp4_hardsub_command,
     build_mux_command,
     build_split_command,
     is_mkv_file,
@@ -277,13 +279,27 @@ class MuxTab(DropAwareWidget):
         self.mux_fmt_group.addButton(self.rdo_mux_mkv)
         self.rdo_mux_mp4.toggled.connect(self._on_output_format_changed)
         self.rdo_mux_mkv.toggled.connect(self._on_output_format_changed)
-        self.lbl_mux_engine_hint = QLabel("引擎：MP4Box（MP4 / M4V / M4A，标准软字幕）")
+
+        self.lbl_mp4_sub_mode = QLabel("字幕方式：")
+        self.cmb_mp4_sub_mode = QComboBox()
+        self.cmb_mp4_sub_mode.addItem("硬字幕 (ASS 烧录 · 原分辨率)", "hard")
+        self.cmb_mp4_sub_mode.addItem("软字幕 (纯文本无损 · 备用)", "soft")
+        self.cmb_mp4_sub_mode.setToolTip(
+            "硬字幕（默认）：有字幕轨时调用 FFmpeg 将 ASS 特效完整烧录进画面，保持原分辨率、原帧率与无损音频；无字幕轨时自动无损封装。\n"
+            "软字幕（备用）：无损封装不重编码，将 ASS 转为 MP4 纯文本软字幕轨道（不保留 ASS 样式规则）。"
+        )
+        self.cmb_mp4_sub_mode.currentIndexChanged.connect(self._on_output_format_changed)
+
+        self.lbl_mux_engine_hint = QLabel("")
         self.lbl_mux_engine_hint.setObjectName("MutedLabel")
         self.lbl_mux_engine_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         fmt_row.addWidget(self.rdo_mux_mp4)
-        fmt_row.addSpacing(12)
+        fmt_row.addSpacing(10)
         fmt_row.addWidget(self.rdo_mux_mkv)
-        fmt_row.addSpacing(16)
+        fmt_row.addSpacing(14)
+        fmt_row.addWidget(self.lbl_mp4_sub_mode)
+        fmt_row.addWidget(self.cmb_mp4_sub_mode)
+        fmt_row.addSpacing(12)
         fmt_row.addWidget(self.lbl_mux_engine_hint, 1)
         root.addLayout(fmt_row)
 
@@ -299,6 +315,7 @@ class MuxTab(DropAwareWidget):
         out_row.addWidget(btn_browse_out)
         out_row.addWidget(btn_open_out)
         root.addLayout(out_row)
+        self._on_output_format_changed()
 
         # Action bar
         act_row = QHBoxLayout()
@@ -502,12 +519,20 @@ class MuxTab(DropAwareWidget):
     def _current_output_format(self) -> str:
         return "mkv" if self.rdo_mux_mkv.isChecked() else "mp4"
 
+    def _is_mp4_hardsub(self) -> bool:
+        return self._current_output_format() == "mp4" and self.cmb_mp4_sub_mode.currentData() == "hard"
+
     def _on_output_format_changed(self) -> None:
         is_mkv = self.rdo_mux_mkv.isChecked()
+        self.lbl_mp4_sub_mode.setVisible(not is_mkv)
+        self.cmb_mp4_sub_mode.setVisible(not is_mkv)
+
         if is_mkv:
-            self.lbl_mux_engine_hint.setText("引擎：MKVToolNix（MKV / MKA / WebM，兼容全格式字幕）")
+            self.lbl_mux_engine_hint.setText("引擎：MKVToolNix（MKV 原生支持 ASS 软字幕与全部特效）")
+        elif self._is_mp4_hardsub():
+            self.lbl_mux_engine_hint.setText("引擎：FFmpeg（含字幕时烧录 ASS 硬字幕·原分辨率；无字幕时无损封装）")
         else:
-            self.lbl_mux_engine_hint.setText("引擎：MP4Box（MP4 / M4V / M4A，标准软字幕）")
+            self.lbl_mux_engine_hint.setText("引擎：MP4Box（纯文本软字幕·备用；保留 ASS 特效请用硬字幕或 MKV）")
 
         cur = self.txt_output.text().strip()
         if cur:
@@ -561,9 +586,26 @@ class MuxTab(DropAwareWidget):
         fps_override = "" if fps_text.startswith("自动") else fps_text
 
         out_fmt = self._current_output_format()
+        video_tracks = [t for t in self.tracks if t.kind == "video"]
+        sub_tracks = [t for t in self.tracks if t.kind == "text"]
+        # Use FFmpeg hardsub only when MP4 hardsub is selected AND there is at least one subtitle track;
+        # when no subtitle track is present, fall through to lossless MP4Box muxing automatically.
+        is_hardsub = self._is_mp4_hardsub() and bool(sub_tracks)
 
-        # Warn if trying to feed MKV container directly into legacy MP4Box
-        if out_fmt == "mp4" and any(is_mkv_file(t.file_path, t.container_format) for t in self.tracks):
+        if is_hardsub:
+            if not get_ffmpeg_path():
+                QMessageBox.warning(
+                    self,
+                    "未找到 FFmpeg",
+                    "MP4 硬字幕压制需要 FFmpeg。\n请确认系统已安装 ffmpeg（并在 PATH 中），或将 ffmpeg.exe 放入软件的 Tools 目录。",
+                )
+                return None
+            if not video_tracks:
+                QMessageBox.information(self, "提示", "硬字幕压制需要包含至少一条视频轨道。")
+                return None
+
+        # Warn if trying to feed MKV container directly into legacy MP4Box (FFmpeg hardsub supports MKV natively)
+        if out_fmt == "mp4" and not is_hardsub and any(is_mkv_file(t.file_path, t.container_format) for t in self.tracks):
             ans = QMessageBox.question(
                 self,
                 "MKV 源混流为 MP4 提醒",
@@ -577,9 +619,8 @@ class MuxTab(DropAwareWidget):
                 return None
 
         # Warn if muxing a raw video stream with unknown FPS and no manual FPS set
-        video_tracks = [t for t in self.tracks if t.kind == "video"]
         if video_tracks and not video_tracks[0].fps and not fps_override:
-            engine_name = "mkvmerge" if out_fmt == "mkv" else "MP4Box"
+            engine_name = "FFmpeg" if is_hardsub else ("mkvmerge" if out_fmt == "mkv" else "MP4Box")
             ans = QMessageBox.question(
                 self,
                 "未检测到视频帧率 (FPS)",
@@ -597,6 +638,16 @@ class MuxTab(DropAwareWidget):
             out = self.txt_output.text().strip()
             if not out:
                 return None
+
+        if is_hardsub:
+            cmd = build_mp4_hardsub_command(
+                self.tracks,
+                out,
+                video_fps_override=fps_override,
+            )
+            dur_sec = (video_tracks[0].duration_ms / 1000.0) if video_tracks and video_tracks[0].duration_ms else 0.0
+            return QueueJob(job_type="Mux (MP4 硬字幕)", commands=[cmd], output_target=out, duration_sec=dur_sec)
+
         cmd = build_mux_command(
             self.tracks,
             out,

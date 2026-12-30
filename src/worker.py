@@ -18,6 +18,14 @@ from .mp4box_engine import (
 # Match MP4Box "(45/100)" and MP4Box / MKVToolNix "45%" / "Progress: 45%"
 _PROGRESS_FRAC_RE = re.compile(r"\((\d{1,3})/100\)")
 _PROGRESS_PCT_RE = re.compile(r"\b(\d{1,3})%")
+# Match FFmpeg "Duration: HH:MM:SS.xx" and progress "time=HH:MM:SS.xx"
+_FFMPEG_DUR_RE = re.compile(r"Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)")
+_FFMPEG_TIME_RE = re.compile(r"time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)")
+_FFMPEG_SPEED_RE = re.compile(r"speed=\s*([\d\.]+x)")
+
+
+def _hms_to_sec(h: str, m: str, s: str) -> float:
+    return int(h) * 3600 + int(m) * 60 + float(s)
 
 
 class MP4BoxWorker(QThread):
@@ -43,6 +51,7 @@ class MP4BoxWorker(QThread):
         self._abort = False
         self._paused = False
         self._current_proc: Optional[subprocess.Popen] = None
+        self._ffmpeg_total_sec: float = 0.0
 
     def request_abort(self) -> None:
         self._abort = True
@@ -86,6 +95,8 @@ class MP4BoxWorker(QThread):
 
                 exe_name = Path(cmd[0]).name if cmd else "Engine"
                 is_mkvmerge = exe_name.lower() == "mkvmerge.exe"
+                is_ffmpeg = "ffmpeg" in exe_name.lower()
+                self._ffmpeg_total_sec = job.duration_sec if job.duration_sec > 0 else 0.0
 
                 cmd_str = format_command(cmd)
                 self.log_line.emit(f"▶ [{job.job_type} · {exe_name}] ({cmd_idx + 1}/{total_cmds}) {cmd_str}")
@@ -124,14 +135,14 @@ class MP4BoxWorker(QThread):
                             buf.clear()
                             if line:
                                 collected_output.append(line)
-                                self._handle_line(line, cmd_idx, total_cmds, job.job_type)
+                                self._handle_line(line, cmd_idx, total_cmds, job.job_type, is_ffmpeg)
                     else:
                         buf.extend(ch)
                 if buf:
                     line = self._decode_bytes(bytes(buf)).strip()
                     if line:
                         collected_output.append(line)
-                        self._handle_line(line, cmd_idx, total_cmds, job.job_type)
+                        self._handle_line(line, cmd_idx, total_cmds, job.job_type, is_ffmpeg)
 
                 rc = proc.wait()
                 self._current_proc = None
@@ -187,7 +198,25 @@ class MP4BoxWorker(QThread):
         )
         self.all_finished.emit(all_ok and not self._abort, summary)
 
-    def _handle_line(self, line: str, cmd_idx: int, total_cmds: int, job_type: str) -> None:
+    def _handle_line(self, line: str, cmd_idx: int, total_cmds: int, job_type: str, is_ffmpeg: bool = False) -> None:
+        if is_ffmpeg:
+            if self._ffmpeg_total_sec <= 0:
+                dm = _FFMPEG_DUR_RE.search(line)
+                if dm:
+                    self._ffmpeg_total_sec = _hms_to_sec(dm.group(1), dm.group(2), dm.group(3))
+            tm = _FFMPEG_TIME_RE.search(line)
+            if tm and ("frame=" in line or "size=" in line):
+                cur_sec = _hms_to_sec(tm.group(1), tm.group(2), tm.group(3))
+                sm = _FFMPEG_SPEED_RE.search(line)
+                spd = f" · {sm.group(1)}" if sm else ""
+                if self._ffmpeg_total_sec > 0:
+                    pct = min(99, max(0, int((cur_sec / self._ffmpeg_total_sec) * 100)))
+                    overall = int(((cmd_idx + pct / 100.0) / total_cmds) * 100)
+                    self.progress_changed.emit(overall, f"{job_type}：{pct}% ({tm.group(1)}:{tm.group(2)}:{tm.group(3)}{spd})")
+                else:
+                    self.progress_changed.emit(0, f"{job_type}：{tm.group(1)}:{tm.group(2)}:{tm.group(3)}{spd}")
+                return
+
         m = _PROGRESS_FRAC_RE.search(line)
         if not m:
             m = _PROGRESS_PCT_RE.search(line)

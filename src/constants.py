@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 
 APP_NAME = "MP4-mkv gui"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_TITLE = f"{APP_NAME}  v{APP_VERSION}"
 
 
@@ -30,6 +31,15 @@ def get_mkvmerge_path() -> Path:
 
 def get_mkvextract_path() -> Path:
     return get_tools_dir() / "mkvextract.exe"
+
+
+def get_ffmpeg_path() -> Path | None:
+    """Locate ffmpeg.exe: prefer portable Tools/ffmpeg.exe, then system PATH."""
+    local = get_tools_dir() / "ffmpeg.exe"
+    if local.exists():
+        return local
+    found = shutil.which("ffmpeg")
+    return Path(found) if found else None
 
 
 def get_mediainfo_dll_path() -> Path:
